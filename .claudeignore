@@ -1,0 +1,20 @@
+# Generated output
+output/
+*.textbundle/
+
+# Ghost Notes content (large, not relevant to the script)
+Areas/
+Books/
+Charts/
+DailyNotes/
+Definitions/
+Ideas/
+Images/
+Methods/
+Pages/
+Projects/
+Queries/
+Quotes/
+Tasks/
+Tips/
+Weblinks/
