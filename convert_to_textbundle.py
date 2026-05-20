@@ -20,6 +20,32 @@ IMG_MD_RE = re.compile(r'!\[([^\]]*)\]\((' + _URL_BALANCED + r')\)')
 # Matches <img src="path"> or <img src='path'>
 IMG_HTML_RE = re.compile(r'<img\b[^>]*\bsrc=["\']([^"\']+)["\'][^>]*>', re.IGNORECASE)
 
+# Single-backtick spans that contain at least one newline (Capacities multiline inline code)
+INLINE_MULTILINE_CODE_RE = re.compile(r'(?<!`)`(?!`)((?:[^`]*\n)+[^`]*)`(?!`)')
+_FENCE_OPEN_RE = re.compile(r'^(`{3,}|~{3,})')
+
+
+def escape_leading_hashtags(text: str) -> str:
+    """Escape # that opens a hashtag at the start of a line, skipping fenced code blocks."""
+    result = []
+    in_fence = False
+    fence_marker = ''
+    for line in text.split('\n'):
+        if not in_fence:
+            m = _FENCE_OPEN_RE.match(line)
+            if m:
+                in_fence = True
+                fence_marker = m.group(1)
+                result.append(line)
+            else:
+                result.append(re.sub(r'^(#\w)', r'\\\1', line))
+        else:
+            result.append(line)
+            if re.match(r'^' + re.escape(fence_marker) + r'\s*$', line):
+                in_fence = False
+                fence_marker = ''
+    return '\n'.join(result)
+
 # Front matter type field — used to detect image-container notes
 _FM_TYPE_RE = re.compile(r"^type:\s*['\"]?(\w+)['\"]?", re.MULTILINE)
 # Matches plain [text](path) links (not image embeds)
@@ -39,6 +65,45 @@ def is_image_container(md_file: Path) -> bool:
         return False
     m = _FM_TYPE_RE.search(header)
     return m is not None and m.group(1).lower() == 'image'
+
+
+def is_task(md_file: Path) -> bool:
+    """Return True if this .md file is a Task note (type: Task in front matter)."""
+    try:
+        header = md_file.read_text(encoding='utf-8', errors='replace')[:512]
+    except OSError:
+        return False
+    m = _FM_TYPE_RE.search(header)
+    return m is not None and m.group(1).lower() == 'task'
+
+
+def build_tasks_bundle(task_files: list[Path], output_dir: Path, warnings: list[str]) -> None:
+    """Collect all Task notes into a single Tasks.textbundle in the output root."""
+    _completed_re = re.compile(r'^completed:\s*(?!null)(\S+)', re.MULTILINE)
+    _title_re = re.compile(r"^title:\s*['\"]?(.+?)['\"]?\s*$", re.MULTILINE)
+
+    lines = ['# Tasks', '']
+    for md_file in sorted(task_files):
+        try:
+            text = md_file.read_text(encoding='utf-8', errors='replace')
+        except OSError as e:
+            warnings.append(f'  [ERROR] {md_file}: {e}')
+            continue
+
+        end = text.find('\n---', 3)
+        fm = text[3:end] if text.startswith('---') and end != -1 else ''
+
+        m = _title_re.search(fm)
+        title = m.group(1).strip() if m else md_file.stem
+        done = bool(_completed_re.search(fm))
+        checkbox = 'x' if done else ' '
+        lines.append(f'- [{checkbox}] {title}')
+
+    bundle_dir = output_dir / 'Tasks.textbundle'
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    (bundle_dir / 'assets').mkdir(exist_ok=True)
+    (bundle_dir / 'text.markdown').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    (bundle_dir / 'info.json').write_text(json.dumps(INFO_JSON, indent=2), encoding='utf-8')
 
 
 def is_remote(path: str) -> bool:
@@ -117,16 +182,16 @@ def resolve_image(ref_path: str, md_file: Path) -> Path | None:
     return candidate
 
 
-def strip_front_matter(text: str) -> tuple[str, list[str]]:
-    """Remove YAML front matter and return (remaining_text, tags).
+def strip_front_matter(text: str) -> tuple[str, list[str], str, str, str]:
+    """Remove YAML front matter and return (remaining_text, tags, title, type, url).
 
     Handles both inline tags: [a, b, c] and null/empty lists.
     """
     if not text.startswith('---'):
-        return text, []
+        return text, [], '', '', ''
     end = text.find('\n---', 3)
     if end == -1:
-        return text, []
+        return text, [], '', '', ''
     fm = text[3:end]
     remaining = text[end + 4:].lstrip('\n')
 
@@ -137,7 +202,22 @@ def strip_front_matter(text: str) -> tuple[str, list[str]]:
         if inner:
             tags = [t.strip().strip('\'"') for t in inner.split(',') if t.strip()]
 
-    return remaining, tags
+    title = ''
+    m = re.search(r"^title:\s*['\"]?(.+?)['\"]?\s*$", fm, re.MULTILINE)
+    if m:
+        title = m.group(1).strip()
+
+    note_type = ''
+    m = re.search(r"^type:\s*['\"]?(\w+)['\"]?", fm, re.MULTILINE)
+    if m:
+        note_type = m.group(1)
+
+    url = ''
+    m = re.search(r'^url:\s*(\S+)', fm, re.MULTILINE)
+    if m:
+        url = m.group(1).strip()
+
+    return remaining, tags, title, note_type, url
 
 
 def process_md_file(
@@ -150,10 +230,20 @@ def process_md_file(
 
     text = md_file.read_text(encoding='utf-8', errors='replace')
 
-    # Strip front matter; convert tags to hashtags prepended to the body
-    text, tags = strip_front_matter(text)
+    # Strip front matter; prepend title heading then hashtags before the body
+    text, tags, title, note_type, url = strip_front_matter(text)
+    if title:
+        # Body always has a matching H1 — remove it to avoid duplication
+        text = re.sub(r'^# [^\n]*\n?', '', text, count=1)
+
+    prefix = ''
+    if title:
+        prefix += f'# {title}\n\n'
     if tags:
-        text = ' '.join(f'#{t}' for t in tags) + '\n\n' + text
+        prefix += 'Tags: ' + ' '.join(f'#{t}' for t in tags) + '\n\n'
+    if note_type == 'Weblink' and url:
+        prefix += f'[{title}]({url})\n\n'
+    text = prefix + text
 
     # asset_map: asset filename -> source Path (to detect collisions)
     asset_map: dict[str, Path] = {}
@@ -228,6 +318,14 @@ def process_md_file(
     # Drop lines that are now entirely whitespace due to link removal
     text = re.sub(r'^ +$', '', text, flags=re.MULTILINE)
 
+    # Convert Capacities multiline inline code to fenced blocks
+    text = INLINE_MULTILINE_CODE_RE.sub(
+        lambda m: f'```\n{m.group(1)}\n```', text
+    )
+
+    # Escape hashtags at the start of a line in the body (would be parsed as headings)
+    text = escape_leading_hashtags(text)
+
     # Write text.markdown and info.json (Craft expects .markdown, not .md)
     (bundle_dir / 'text.markdown').write_text(text, encoding='utf-8')
     (bundle_dir / 'info.json').write_text(
@@ -239,11 +337,17 @@ def convert(input_dir: Path, output_dir: Path) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
 
     all_md = sorted(input_dir.rglob('*.md'))
-    md_files = [f for f in all_md if not is_image_container(f)]
-    skipped_containers = len(all_md) - len(md_files)
+    task_files = [f for f in all_md if is_task(f)]
+    task_set = set(task_files)
+    md_files = [f for f in all_md if not is_image_container(f) and f not in task_set]
+    skipped_containers = len(all_md) - len(md_files) - len(task_files)
     total = len(md_files)
     created = 0
     warnings: list[str] = []
+
+    if task_files:
+        build_tasks_bundle(task_files, output_dir, warnings)
+        created += 1
 
     for md_file in md_files:
         rel = md_file.relative_to(input_dir)
@@ -262,7 +366,7 @@ def convert(input_dir: Path, output_dir: Path) -> None:
     # Summary
     print(f"\n{'='*50}")
     print(f"Conversion complete")
-    print(f"  Markdown files found : {total} ({skipped_containers} image-container notes skipped)")
+    print(f"  Markdown files found : {total} ({skipped_containers} image-container notes skipped, {len(task_files)} tasks collected)")
     print(f"  Bundles created      : {created}")
     print(f"  Warnings             : {len(warnings)}")
     if warnings:
